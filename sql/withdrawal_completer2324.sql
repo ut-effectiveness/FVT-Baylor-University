@@ -6,7 +6,7 @@ WITH wdrl AS (
     FROM   banner.sfrwdrl w
                JOIN   banner.stvests e
                       ON  e.stvests_code = w.sfrwdrl_ests_code
-    WHERE  w.sfrwdrl_term_code IN ('202330','202340','202420')
+    WHERE  w.sfrwdrl_term_code IN ('202340','202420','202430')
       AND    e.stvests_wd_ind = 'Y'
     GROUP  BY w.sfrwdrl_pidm, w.sfrwdrl_term_code
 ),
@@ -51,7 +51,7 @@ WITH wdrl AS (
     FROM   banner.sfrwdrl w
                JOIN   banner.stvests e
                       ON e.stvests_code = w.sfrwdrl_ests_code
-    WHERE  w.sfrwdrl_term_code IN ('202230','202240','202320')
+    WHERE  w.sfrwdrl_term_code IN ('202340','202420','202430')
       AND  e.stvests_wd_ind = 'Y'
     GROUP  BY w.sfrwdrl_pidm, w.sfrwdrl_term_code
 ),
@@ -60,7 +60,7 @@ WITH wdrl AS (
                 g.shrdgmr_term_code_grad AS term_code,
                 MAX(g.shrdgmr_grad_date::date) AS exit_date
          FROM   banner.shrdgmr g
-         WHERE  g.shrdgmr_term_code_grad IN ('202230','202240','202320')
+         WHERE  g.shrdgmr_term_code_grad IN ('202340','202420','202430')
            AND  g.shrdgmr_degs_code = 'AW'          -- your awarded status code
          GROUP  BY g.shrdgmr_pidm, g.shrdgmr_term_code_grad
      ),
