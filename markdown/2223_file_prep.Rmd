@@ -1,0 +1,359 @@
+---
+title: "2223_file_prep"
+author: "Candi Pierce"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+Loads essential R packages for data manipulation (dplyr), reading files (readxl, readr), string operations (stringr), and custom SQL data access (utHelpR). tidyr and purrr are called with `::`.
+```{r, warning=FALSE, message=FALSE}
+library(dplyr)
+library(utHelpR)
+library(readxl)
+library(readr)
+library(stringr)
+```
+
+Reads the FVT-GE cohort file and the SQL datasets. Every cohort column is read as text so SSNs, CIP codes, student IDs and dates keep their leading zeros and original format.
+```{r, warning=FALSE, message=FALSE}
+fvt_ge_cohort_2223_df <- read_csv(
+  "/Volumes/Share/IE/Secure/FVT-GE/Re-opened Files/2024/003671_20222023.csv",
+  col_types = cols(.default = col_character())
+)
+
+student_cip               <- utHelpR::get_data_from_sql_file('student_cip.sql')
+student_record            <- utHelpR::get_data_from_sql_file('student_record.sql')
+aid_year_budget           <- utHelpR::get_data_from_sql_file('aid_year_budget.sql')
+charges_assessed          <- utHelpR::get_data_from_sql_file('2223_charges_assessed.sql')          # all terms through 202330
+term_aid_year             <- utHelpR::get_data_from_sql_file('term_to_aid_year.sql')
+withdrawal_completer_2223 <- utHelpR::get_data_from_sql_file('withdrawal_completer2223.sql')
+# period_budget and financial_aid are not used for the 2022-23 TA file, so they are no longer loaded.
+```
+
+
+Program window helper: a term counts toward a program if it is on or after the program's first term and before the next program's first term.
+```{r}
+in_program_window <- function(termid, first_term_code, derived_last_term_code) {
+  termid >= first_term_code &
+    (is.na(derived_last_term_code) | termid < derived_last_term_code)
+}
+```
+
+
+Joins student records with CIP codes and removes unnecessary columns to prepare a dataset linking students to their academic programs.
+```{r}
+cip_record_df <- student_record %>%
+  left_join(student_cip, join_by(pidm, cipcode == cip_code)) %>%
+  select(-c(cip_count, cip_sequence))
+```
+
+
+## TA - Private Loans
+Private education loans only (same detail codes as the 2023-24 file). Confirm with Financial Aid that no other private loan codes were used in earlier years.
+```{r}
+total_student_loan_df <- charges_assessed %>%
+  filter(detailcode %in% c("ALTM", "ALTP")) %>%
+  inner_join(cip_record_df, by = "pidm", relationship = "many-to-many") %>%
+  filter(in_program_window(termid, first_term_code, derived_last_term_code)) %>%
+  group_by(studentid, pidm, cipcode) %>%
+  summarise(total_loans_amount = round(sum(amount, na.rm = TRUE)), .groups = "drop") %>%
+  arrange(studentid, cipcode)
+```
+
+
+## TA - Institutional Debt
+Institutional debt as of the exit date: the completion date, or the withdrawal date (`sfrwdrl_activity_date`) + 45 days. The SQL already matches each exit to its program (CIP code) and nets out aid and payments. One exit per student and program: a completion takes priority over a withdrawal, then the latest term.
+```{r}
+total_institutional_debt_df <- withdrawal_completer_2223 %>%
+  mutate(exit_rank = if_else(exit_type == "COMPLETER", 1L, 2L)) %>%
+  group_by(pidm, cip_code) %>%
+  arrange(exit_rank, desc(term_code), .by_group = TRUE) %>%
+  slice(1) %>%
+  ungroup() %>%
+  transmute(pidm,
+            cipcode = cip_code,
+            total_debt_amount = round(balance_at_cutoff),
+            exit_type, exit_date, cutoff_date)
+```
+
+
+## TA - Total Amount of Tuition & Fees
+Filters tuition and fee charges and summarizes total amounts per student and CIP code for their enrollment duration.
+```{r}
+total_tuition_fees_df <- charges_assessed %>%
+  filter(catcode %in% c("TUI", "TU1", "TUD", "TUG", "TUN", "FE1", "FE2", "FEE")) %>%
+  inner_join(cip_record_df, by = "pidm", relationship = "many-to-many") %>%
+  filter(in_program_window(termid, first_term_code, derived_last_term_code)) %>%
+  group_by(studentid, pidm, cipcode) %>%
+  summarise(total_tuition_amount = round(sum(amount, na.rm = TRUE)), .groups = "drop") %>%
+  filter(total_tuition_amount > 0) %>%
+  arrange(pidm, cipcode)
+```
+
+
+## TA - Total Amount of Allowance for Books and Supplies
+Extracts book and supply budget components, aligns them with academic terms, and calculates prorated totals per student and CIP code.
+```{r}
+# Step 1: Filter for Books and Supplies
+books_supplies <- aid_year_budget %>%
+  filter(component == "B+S")
+
+# Step 2: Join with term_aid_year to get termid for each aidyear
+books_with_terms <- books_supplies %>%
+  inner_join(term_aid_year, by = "aidyear", relationship = "many-to-many")  # term_aid_year has columns: termid, aidyear
+
+# Step 3: Join with cip_record_df by pidm only, then filter by term boundaries
+# NOTE: this splits the aid-year allowance across fall and spring whether or not
+# the student was enrolled in both terms.
+books_split_df <- books_with_terms %>%
+  inner_join(cip_record_df, by = "pidm", relationship = "many-to-many") %>%
+  filter(in_program_window(termid, first_term_code, derived_last_term_code)) %>%
+  mutate(
+    split_amount = case_when(
+      str_ends(termid, "30") ~ 0,
+      str_ends(termid, "20|40") ~ aidamount / 2,
+      TRUE ~ 0
+    )
+  )
+
+# Step 4: Summarize totals by studentid, pidm, cipcode
+total_books_supplies_df <- books_split_df %>%
+  group_by(studentid, pidm, cipcode) %>%
+  summarise(total_books_amount = round(sum(split_amount, na.rm = TRUE)), .groups = "drop") %>%
+  filter(total_books_amount > 0) %>%
+  arrange(pidm, cipcode)
+```
+
+
+## TA - Total Amount of Grants & Scholarships Received
+Filters relevant financial aid categories and computes total grants and scholarships received per student and CIP code.
+```{r}
+total_grants_scholarships_df <- charges_assessed %>%
+  filter(! detailcode %in% c("8479","8480","8481","8899","8954","8955","8984","8993", "8994","8995","8996","8997","8862")) %>%   # remove CARES funds
+  filter(catcode %in% c("FA", "FA1", "FAN", "FAW", "FSW", "FWN", "FWR")) %>%
+  inner_join(cip_record_df, by = "pidm", relationship = "many-to-many") %>%
+  filter(in_program_window(termid, first_term_code, derived_last_term_code)) %>%
+  group_by(studentid, pidm, cipcode) %>%
+  summarise(total_grants_amount = round(sum(amount, na.rm = TRUE)), .groups = "drop") %>%
+  filter(total_grants_amount > 0) %>%
+  arrange(pidm, cipcode)
+```
+
+
+## Title IV Aid Received (for the Invalid Flag)
+Title IV aid per student and program, using the FA1 logic from the 2023-24 file. Students with none get Invalid Flag "T" (Title IV aid not received for the program). Confirm with Marcie that FA1 is the right way to identify Title IV aid.
+```{r}
+total_title_iv_df <- charges_assessed %>%
+  filter(catcode == "FA1",
+         !detailcode %in% c("HES1","KMPS","OP24","OP25","OP26","OP27","OPPO","PPSC","STLF","TBPG","8399")) %>%
+  inner_join(cip_record_df, by = "pidm", relationship = "many-to-many") %>%
+  filter(in_program_window(termid, first_term_code, derived_last_term_code)) %>%
+  group_by(studentid, pidm, cipcode) %>%
+  summarise(title_iv_amount = sum(amount, na.rm = TRUE), .groups = "drop")
+```
+
+
+## Student file population with term and major
+Combines all calculated financial data into a final student-level dataset by SSN and CIP code.
+```{r}
+cip_student_file_df <- cip_record_df %>%
+  select(pidm, studentid, cipcode, ssn) %>%
+  distinct() %>%
+  left_join(total_student_loan_df, by = c("pidm", "studentid", "cipcode")) %>%
+  left_join(total_institutional_debt_df %>% select(pidm, cipcode, total_debt_amount),
+            by = c("pidm", "cipcode")) %>%
+  left_join(total_books_supplies_df, by = c("pidm", "studentid", "cipcode")) %>%
+  left_join(total_tuition_fees_df, by = c("pidm", "studentid", "cipcode")) %>%
+  left_join(total_grants_scholarships_df, by = c("pidm", "studentid", "cipcode")) %>%
+  left_join(total_title_iv_df, by = c("pidm", "studentid", "cipcode")) %>%
+  select(-pidm)
+```
+
+
+## Cohort keys
+Pads the join keys so they match Banner's format.
+```{r}
+cohort_keyed_df <- fvt_ge_cohort_2223_df %>%
+  mutate(
+    `Student Social Security Number` = str_pad(`Student Social Security Number`, width = 9, pad = "0"),
+    `CIP Code` = str_pad(str_remove_all(`CIP Code`, "\\."), width = 6, pad = "0"),
+    `College Student ID` = if_else(is.na(`College Student ID`), NA_character_,
+                                   str_pad(`College Student ID`, width = 8, pad = "0"))
+  )
+```
+
+
+Manual College Student ID fixes: one row per student. Keep both values in quotes so leading zeros aren't lost. Your ID replaces any existing ID for that SSN; to fill only blank IDs, swap the order inside `coalesce()`.
+```{r}
+id_fixes <- tribble(
+  ~ssn,        ~student_id,
+  "123456789", "00123456",
+  "987654321", "00654321"
+) %>%
+  mutate(ssn        = str_pad(ssn, width = 9, pad = "0"),
+         student_id = str_pad(student_id, width = 8, pad = "0"))
+
+# Stop if the same SSN is entered twice (it would duplicate cohort rows)
+stopifnot(!any(duplicated(id_fixes$ssn)))
+
+cohort_keyed_df <- cohort_keyed_df %>%
+  left_join(id_fixes, by = c("Student Social Security Number" = "ssn")) %>%
+  mutate(`College Student ID` = coalesce(student_id, `College Student ID`)) %>%
+  select(-student_id)
+
+# Confirm the fixes were applied
+cohort_keyed_df %>%
+  filter(`Student Social Security Number` %in% id_fixes$ssn) %>%
+  select(`Student Social Security Number`, `College Student ID`, `CIP Code`)
+```
+
+
+## Checks
+Duplicate keys: SSN + CIP combinations that match more than one Banner row would duplicate cohort rows in the final file. The `NA` SSN group is excluded because it can't match the cohort.
+```{r}
+duplicate_keys_df <- cip_student_file_df %>%
+  filter(!is.na(ssn)) %>%
+  count(ssn, cipcode) %>%
+  filter(n > 1)
+
+nrow(duplicate_keys_df)
+
+# Rows behind each duplicate: different pidm = duplicate person record; same pidm, different studentid = ID change
+duplicate_rows_df <- cip_record_df %>%
+  semi_join(duplicate_keys_df, by = c("ssn", "cipcode")) %>%
+  arrange(ssn, studentid)
+```
+
+
+Unmatched by SSN + CIP: cohort rows with no Banner match. These would be reported with all-zero amounts. `times_in_cohort` counts the student's rows in the cohort file, and `other_cohort_cips` lists their other cohort CIP codes.
+```{r}
+# Returns the student's other cohort CIP codes, or NA if they have only one
+other_cips <- function(all_cips, this_cip) {
+  others <- setdiff(all_cips, this_cip)
+  if (length(others) == 0) {
+    return(NA_character_)
+  }
+  paste(others, collapse = ", ")
+}
+
+cohort_cip_summary <- cohort_keyed_df %>%
+  filter(!is.na(`College Student ID`)) %>%
+  group_by(`College Student ID`) %>%
+  summarise(times_in_cohort = n(),
+            all_cohort_cips = list(unique(`CIP Code`)),
+            .groups = "drop")
+
+unmatched_cohort_id_df <- cohort_keyed_df %>%
+  filter(!is.na(`College Student ID`)) %>%
+  anti_join(cip_student_file_df,
+            by = c("College Student ID" = "studentid", "CIP Code" = "cipcode")) %>%
+  left_join(cohort_cip_summary, by = "College Student ID") %>%
+  mutate(other_cohort_cips = purrr::map2_chr(all_cohort_cips, `CIP Code`, other_cips)) %>%
+  select(-all_cohort_cips) %>%
+  relocate(times_in_cohort, other_cohort_cips, .after = `CIP Code`)
+
+nrow(unmatched_cohort_df)
+
+# Banner CIP codes for the unmatched student IDs: a different cipcode = CIP mismatch; NA = ID not in Banner data
+unmatched_banner_cips_df <- unmatched_cohort_id_df %>%
+  select(`College Student ID`, `Student Social Security Number`, `CIP Code`,
+         times_in_cohort, other_cohort_cips) %>%
+  left_join(cip_record_df %>% distinct(studentid, cipcode),
+            by = c("College Student ID" = "studentid")) %>%
+  arrange(`College Student ID`)
+```
+
+
+Unmatched by College Student ID + CIP. Rows with no College Student ID are left out because they can't match on ID.
+```{r}
+unmatched_cohort_id_df <- cohort_keyed_df %>%
+  filter(!is.na(`College Student ID`)) %>%
+  anti_join(cip_student_file_df,
+            by = c("College Student ID" = "studentid", "CIP Code" = "cipcode"))
+
+nrow(unmatched_cohort_id_df)
+sum(is.na(cohort_keyed_df$`College Student ID`))   # rows with no College Student ID
+
+# Side-by-side by person: ID match only = SSN problem; SSN match only = ID blank or out of date; neither = usually a CIP mismatch
+cohort_keyed_df %>%
+  mutate(
+    ssn_match = !(`Student Social Security Number` %in% unmatched_cohort_df$`Student Social Security Number`),
+    id_match  = !is.na(`College Student ID`) &
+                !(`College Student ID` %in% unmatched_cohort_id_df$`College Student ID`)
+  ) %>%
+  count(ssn_match, id_match)
+```
+
+
+## Final TA file
+Merges the cohort with the calculated amounts. Invalid Flag:
+- "N": included in the report; amounts populated.
+- "T": no Title IV aid received for the program; record excluded and amounts left blank.
+
+"Y" is not used: it tells NSLDS to deactivate a previously reported record.
+```{r}
+ta_amount_cols <- c(
+  "Total Amount Student Received in Private Education Loans During Student's Entire Enrollment in the Program",
+  "Total Amount of Institutional Debt During Student's Entire Enrollment in the Program",
+  "Total Amount of Tuition & Fees Assessed During Student's Entire Enrollment in the Program",
+  "Total Amount of Allowance for books, supplies, and equipment included in the student's title IV, HEA COA During Student's Entire Enrollment in the Program",
+  "Total Amount of Grants and Scholarships the student received During Student's Entire Enrollment in the Program"
+)
+
+final_TA_file_df <- cohort_keyed_df %>%
+  left_join(cip_student_file_df,
+            by = c("Student Social Security Number" = "ssn", "CIP Code" = "cipcode")) %>%
+  mutate(`Total Amount Student Received in Private Education Loans During Student's Entire Enrollment in the Program` =
+           coalesce(total_loans_amount, 0)) %>%
+  mutate(`Total Amount of Institutional Debt During Student's Entire Enrollment in the Program` =
+           coalesce(total_debt_amount, 0)) %>%
+  mutate(`Total Amount of Tuition & Fees Assessed During Student's Entire Enrollment in the Program` =
+           coalesce(total_tuition_amount, 0)) %>%
+  mutate(
+    `Total Amount of Allowance for books, supplies, and equipment included in the student's title IV, HEA COA During Student's Entire Enrollment in the Program` =
+      if_else(
+        `Total Amount Student Received in Private Education Loans During Student's Entire Enrollment in the Program` == 0 &
+        `Total Amount of Institutional Debt During Student's Entire Enrollment in the Program` == 0 &
+        `Total Amount of Tuition & Fees Assessed During Student's Entire Enrollment in the Program` == 0,
+        0,
+        coalesce(total_books_amount, 0)
+      )
+  ) %>%
+  mutate(`Total Amount of Grants and Scholarships the student received During Student's Entire Enrollment in the Program` =
+           coalesce(total_grants_amount, 0)) %>%
+  mutate(`Invalid Flag` = if_else(is.na(title_iv_amount) | title_iv_amount <= 0, "T", "N")) %>%
+  # "T" records are excluded, so their amounts are left blank
+  mutate(across(all_of(ta_amount_cols), ~ if_else(`Invalid Flag` == "T", NA_real_, .x))) %>%
+  select(!c(total_loans_amount, total_debt_amount, total_tuition_amount, total_books_amount,
+            total_grants_amount, title_iv_amount, studentid)) %>%
+  mutate(
+    `Comprehensive Transition and Postsecondary (CTP) Program Indicator` =
+      tidyr::replace_na(`Comprehensive Transition and Postsecondary (CTP) Program Indicator`, "N"),
+    `Approved Prison Education Program Indicator` =
+      tidyr::replace_na(`Approved Prison Education Program Indicator`, "N"),
+    `GE Program Flag` =
+      tidyr::replace_na(`GE Program Flag`, "N")
+  ) %>%
+  mutate(across(
+    c(`Annual Cost of Attendance (COA)`,
+      `Tuition and Fees Amount for Award Year being Reported`,
+      `Allowance for Books, Supplies, and Equipment`,
+      `Allowance for Housing and Food`,
+      `Institutional Grants and Scholarships`,
+      `Other State, Tribal, or Private Grants`,
+      `Private Loans Amount`),
+    ~ tidyr::replace_na(as.numeric(.x), 0)
+  ))
+
+# Quick summary before writing
+count(final_TA_file_df, `Invalid Flag`)
+```
+
+
+Writes the file. `na = ""` writes missing values as empty fields; readr's default would write the text "NA".
+```{r}
+write_csv(final_TA_file_df, "/Volumes/Share/IE/Secure/FVT-GE/Re-opened Files/updated files/003671_20222023.csv", na = "")
+```
