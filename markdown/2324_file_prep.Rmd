@@ -27,6 +27,7 @@ charges_assessed_2324 <- utHelpR::get_data_from_sql_file('2324_charges_assessed.
 term_aid_year <- utHelpR::get_data_from_sql_file('term_to_aid_year.sql')
 residency <- utHelpR::get_data_from_sql_file('residency_code.sql')                     # terms 202340, 202420, 202430
 withdrawal_completer <- utHelpR::get_data_from_sql_file('withdrawal_completer2324.sql') # balance owed at exit
+#correction_file_2324_df <- read_xlsx("/Volumes/Share/IE/Secure/FVT-GE/new files/correction_file_2324.xlsx")
 
 # The AA yearly amounts must only use award year 2324 terms
 stopifnot(all(charges_assessed_2324$termid %in% c("202340", "202420", "202430")))
@@ -440,9 +441,31 @@ final_AA_file_df <- fvt_ge_cohort_2324_df %>%
 Combines the final TA and AA datasets into a single dataframe (the helper columns studentid and exit_type are dropped so the file keeps the cohort file's layout) and writes it to a CSV file. Using readr so NA values are written as empty strings.
 ```{r}
 combined_df <- bind_rows(final_TA_file_df, final_AA_file_df) %>%
-  select(-any_of(c("studentid", "exit_type"))) %>%
-  mutate(`College Student ID` = str_pad(as.character(`College Student ID`), width = 8, pad = "0")) %>%
-  mutate(`College Student ID` = ifelse(is.na(`College Student ID`), "", `College Student ID`)) %>%
+  # Fill a missing College Student ID from the Banner studentid (pad both to 8 digits first so they compare cleanly)
+  mutate(
+    cohort_id = str_pad(na_if(str_trim(as.character(`College Student ID`)), ""), width = 8, pad = "0"),
+    banner_id = str_pad(na_if(str_trim(as.character(studentid)), ""), width = 8, pad = "0"),
+    `College Student ID` = coalesce(cohort_id, banner_id, "")
+  ) %>% 
+  # 
+  #  mutate(`College Student ID` = case_when(
+  #   `College Student ID` == "" &
+  #     str_to_upper(str_trim(`Student Last Name`)) == "DOE" &
+  #     str_to_upper(str_trim(`Student First Name`)) == "JOHN" ~ "00123456",
+  #   TRUE ~ `College Student ID`
+  # ))
+
+# QA: rows where both IDs exist but disagree (the cohort file's ID is kept; review these)
+id_mismatch_df <- combined_df %>%
+  filter(!is.na(cohort_id), !is.na(banner_id), cohort_id != banner_id) %>%
+  select(`Record Type`, `College Student ID`, banner_id, `CIP Code`)
+nrow(id_mismatch_df)
+
+# QA: rows still missing an ID after the fill (no match to student_record)
+sum(combined_df$`College Student ID` == "")
+
+combined_df <- combined_df %>%
+  select(-any_of(c("studentid", "exit_type", "cohort_id", "banner_id"))) %>%
   mutate(`Student Middle Name` = ifelse(is.na(`Student Middle Name`), "", `Student Middle Name`)) %>%
   mutate(`Student's Enrollment Status as of the 1st Day of Enrollment in the Program` = ifelse(is.na(`Student's Enrollment Status as of the 1st Day of Enrollment in the Program`),"",`Student's Enrollment Status as of the 1st Day of Enrollment in the Program`)) %>%
   mutate(`Program Attendance Status Date During Award Year` = ifelse(is.na(`Program Attendance Status Date During Award Year`),"",`Program Attendance Status Date During Award Year`)) %>%
@@ -457,5 +480,4 @@ count(combined_df, `Record Type`, `Invalid Flag`)
 
 ```{r}
 write_csv(combined_df, "/Volumes/Share/IE/Secure/FVT-GE/Re-opened Files/updated files/003671_20232024.csv", na = "")
-```
 ```

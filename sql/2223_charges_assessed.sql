@@ -12,4 +12,4 @@ SELECT tbraccd_pidm                       AS Pidm
 FROM   banner.tbraccd
 LEFT   JOIN banner.tbbdetc
        ON tbbdetc_detail_code = tbraccd.tbraccd_detail_code
-WHERE  tbraccd_term_code <= '202330';
+WHERE  tbraccd_term_code IN ('202340', '202420', '202430');
